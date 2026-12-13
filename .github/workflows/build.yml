@@ -71,6 +71,17 @@ jobs:
           echo "PROJECT_TYPE=$TYPE" >> "$GITHUB_ENV"
           APP_NAME=$(jq -r '.appName // "ALIPXD App"' payload.json)
           echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          ICON_PATH=$(jq -r '.iconPath // empty' payload.json)
+          if [[ -n "$ICON_PATH" ]]; then
+            case "$ICON_PATH" in
+              /*|*..*) echo "::error::ALIPXD_ICON: path icon tidak valid ($ICON_PATH)"; exit 1 ;;
+            esac
+            if [[ ! -s "project/$ICON_PATH" ]]; then
+              echo "::error::ALIPXD_ICON: file icon $ICON_PATH tidak ditemukan di dalam ZIP source."; exit 1
+            fi
+            echo "Custom icon: $ICON_PATH"
+          fi
+          echo "ICON_PATH=$ICON_PATH" >> "$GITHUB_ENV"
           echo "Detected $TYPE project at $ROOT"
           find "$ROOT" -maxdepth 2 -type f | head -80 || true
       - name: Prepare Flutter Android platform
@@ -117,47 +128,192 @@ jobs:
             fi
             npx expo prebuild --platform android --non-interactive
           fi
+      - name: Prepare icon tools
+        if: env.ICON_PATH != ''
+        shell: bash
+        run: |
+          if python3 -c 'import PIL' 2>/dev/null; then exit 0; fi
+          python3 -m pip install --quiet pillow 2>/dev/null || python3 -m pip install --quiet --break-system-packages pillow 2>/dev/null || true
+          if python3 -c 'import PIL' 2>/dev/null; then exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil
+          python3 -c 'import PIL'
       - name: Apply app name
         shell: bash
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/label.py" <<'PYXML'
-          import os, pathlib, subprocess, xml.etree.ElementTree as ET
-          ns = '{http://schemas.android.com/apk/res/android}'
-          ET.register_namespace('android', 'http://schemas.android.com/apk/res/android')
-          ET.register_namespace('tools', 'http://schemas.android.com/tools')
-          root = pathlib.Path('android') if pathlib.Path('android').is_dir() else pathlib.Path('.')
-          name = os.environ.get('APP_NAME') or 'ALIPXD App'
-          manifests = [p for p in root.rglob('src/main/AndroidManifest.xml') if not {'node_modules', 'build'} & set(p.parts)]
-          if not manifests:
-              raise SystemExit('AndroidManifest.xml not found after platform preparation')
-          icon = pathlib.Path(os.environ.get('GITHUB_WORKSPACE', '.')) / 'project' / 'alipxd_icon.png'
-          for path in manifests:
-              tree = ET.parse(path)
-              app = tree.getroot().find('application')
-              if app is None:
-                  continue
-              app.set(ns + 'label', name)
-              # Label pada activity/intent launcher menimpa label aplikasi, jadi ikut diganti.
-              for item in list(app.findall('activity')) + list(app.findall('activity-alias')):
-                  for intent in item.findall('intent-filter'):
-                      if any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER' for c in intent.findall('category')):
-                          for node in (item, intent):
-                              if node.get(ns + 'label') is not None:
-                                  node.set(ns + 'label', name)
-              launchers = [i for i in list(app.findall('activity')) + list(app.findall('activity-alias'))
-                           if any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER' for c in i.findall('intent-filter/category'))]
-              if icon.is_file() and launchers:
-                  for folder, px in [('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)]:
-                      out = path.parent / 'res' / ('mipmap-' + folder)
-                      out.mkdir(parents=True, exist_ok=True)
-                      size = str(px) + 'x' + str(px)
-                      subprocess.run(['convert', str(icon) + '[0]', '-resize', size, '-background', 'none', '-gravity', 'center', '-extent', size, 'PNG32:' + str(out / 'alipxd_icon.png')], check=True)
-                  for node in [app] + launchers:
-                      for attr in ('icon', 'roundIcon'):
-                          if node is app or node.get(ns + attr) is not None:
-                              node.set(ns + attr, '@mipmap/alipxd_icon')
-              tree.write(path, encoding='utf-8', xml_declaration=True)
+          #!/usr/bin/env python3
+          # ALIPXD worker: pasang nama aplikasi + (opsional) custom launcher icon ke semua manifest Android.
+          # Dipanggil dari workflow build.yml (step "Apply app name") dan ulang dari step build Flutter
+          # bila platform android dibuat ulang. Env: APP_NAME, ICON_PATH (relatif terhadap folder `project/`),
+          # GITHUB_WORKSPACE.
+          import os
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+
+          ANDROID_NS = 'http://schemas.android.com/apk/res/android'
+          TOOLS_NS = 'http://schemas.android.com/tools'
+          ns = '{%s}' % ANDROID_NS
+          tns = '{%s}' % TOOLS_NS
+          ET.register_namespace('android', ANDROID_NS)
+          ET.register_namespace('tools', TOOLS_NS)
+
+          LEGACY = [('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)]
+          ADAPTIVE = [('mdpi', 108), ('hdpi', 162), ('xhdpi', 216), ('xxhdpi', 324), ('xxxhdpi', 432)]
+          ADAPTIVE_SCALE = 66.0 / 108.0  # area aman adaptive icon (66dp dari kanvas 108dp)
+          ICON_NAME = 'alipxd_icon'
+
+
+          def fail(message):
+              print('::error::ALIPXD_ICON: ' + message)
+              sys.exit(1)
+
+
+          def load_icon(path):
+              try:
+                  from PIL import Image, ImageOps
+              except ImportError:
+                  fail('Pillow tidak tersedia di worker, icon tidak dapat diproses.')
+              try:
+                  img = Image.open(path)
+                  img.load()
+                  img = ImageOps.exif_transpose(img)
+                  if getattr(img, 'n_frames', 1) > 1:
+                      img.seek(0)
+                  return img.convert('RGBA')
+              except Exception as exc:  # noqa: BLE001
+                  fail('file icon tidak dapat dibaca sebagai gambar PNG/JPG (%s).' % exc)
+
+
+          def fit_square(img, size, scale=1.0):
+              """Skalakan gambar agar muat di kanvas persegi transparan size x size, tanpa terpotong."""
+              from PIL import Image
+              inner = max(1, int(round(size * scale)))
+              w, h = img.size
+              ratio = min(inner / float(w), inner / float(h))
+              nw, nh = max(1, int(round(w * ratio))), max(1, int(round(h * ratio)))
+              resized = img.resize((nw, nh), Image.LANCZOS)
+              canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+              canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2))  # tanpa mask: salin RGBA apa adanya
+              return canvas
+
+
+          def round_icon(square, size):
+              from PIL import Image, ImageChops, ImageDraw
+              big = size * 4
+              mask = Image.new('L', (big, big), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, big - 1, big - 1), fill=255)
+              mask = mask.resize((size, size), Image.LANCZOS)
+              out = square.copy()
+              out.putalpha(ImageChops.multiply(square.getchannel('A'), mask))
+              return out
+
+
+          def background_hex(img):
+              """Warna latar adaptive icon: rata-rata 4 sudut bila gambar opaque, selain itu putih."""
+              w, h = img.size
+              pts = [img.getpixel(p) for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+              if all(p[3] >= 250 for p in pts):
+                  r, g, b = [int(round(sum(p[i] for p in pts) / 4.0)) for i in range(3)]
+                  return '#%02X%02X%02X' % (r, g, b)
+              return '#FFFFFF'
+
+
+          def write_xml(path, text):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(text, encoding='utf-8')
+
+
+          def install_icon(res, img):
+              """Tulis semua varian launcher icon ke folder res/ sebuah modul Android."""
+              for folder, px in LEGACY:
+                  out = res / ('mipmap-' + folder)
+                  out.mkdir(parents=True, exist_ok=True)
+                  square = fit_square(img, px)
+                  square.save(out / (ICON_NAME + '.png'), 'PNG')
+                  round_icon(square, px).save(out / (ICON_NAME + '_round.png'), 'PNG')
+              for folder, px in ADAPTIVE:
+                  out = res / ('mipmap-' + folder)
+                  out.mkdir(parents=True, exist_ok=True)
+                  fit_square(img, px, ADAPTIVE_SCALE).save(out / (ICON_NAME + '_foreground.png'), 'PNG')
+              write_xml(res / 'values' / (ICON_NAME + '_colors.xml'),
+                        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="%s_background">%s</color>\n</resources>\n'
+                        % (ICON_NAME, background_hex(img)))
+              adaptive = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                          '<adaptive-icon xmlns:android="%s">\n'
+                          '    <background android:drawable="@color/%s_background"/>\n'
+                          '    <foreground android:drawable="@mipmap/%s_foreground"/>\n'
+                          '</adaptive-icon>\n') % (ANDROID_NS, ICON_NAME, ICON_NAME)
+              write_xml(res / 'mipmap-anydpi-v26' / (ICON_NAME + '.xml'), adaptive)
+              write_xml(res / 'mipmap-anydpi-v26' / (ICON_NAME + '_round.xml'), adaptive)
+
+
+          def merge_tools_replace(app, attrs):
+              current = [v.strip() for v in (app.get(tns + 'replace') or '').split(',') if v.strip()]
+              for attr in attrs:
+                  if attr not in current:
+                      current.append(attr)
+              app.set(tns + 'replace', ','.join(current))
+
+
+          def is_launcher(item):
+              return any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER'
+                         for c in item.findall('intent-filter/category'))
+
+
+          def main():
+              name = os.environ.get('APP_NAME') or 'ALIPXD App'
+              icon_rel = (os.environ.get('ICON_PATH') or '').strip()
+              workspace = pathlib.Path(os.environ.get('GITHUB_WORKSPACE', '.'))
+              root = pathlib.Path('android') if pathlib.Path('android').is_dir() else pathlib.Path('.')
+              manifests = [p for p in root.rglob('src/main/AndroidManifest.xml')
+                           if not {'node_modules', 'build'} & set(p.parts)]
+              if not manifests:
+                  raise SystemExit('AndroidManifest.xml not found after platform preparation')
+
+              icon_img = None
+              if icon_rel:
+                  icon_file = workspace / 'project' / icon_rel
+                  if not icon_file.is_file():
+                      fail('file icon "%s" tidak ada di dalam source yang diunduh worker.' % icon_rel)
+                  icon_img = load_icon(icon_file)
+                  print('Custom icon: %s (%dx%d)' % (icon_rel, icon_img.size[0], icon_img.size[1]))
+
+              applied = 0
+              for path in manifests:
+                  tree = ET.parse(path)
+                  app = tree.getroot().find('application')
+                  if app is None:
+                      continue
+                  app.set(ns + 'label', name)
+                  items = list(app.findall('activity')) + list(app.findall('activity-alias'))
+                  # Label pada activity/intent launcher menimpa label aplikasi, jadi ikut diganti.
+                  for item in items:
+                      for intent in item.findall('intent-filter'):
+                          if any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER' for c in intent.findall('category')):
+                              for node in (item, intent):
+                                  if node.get(ns + 'label') is not None:
+                                      node.set(ns + 'label', name)
+                  launchers = [i for i in items if is_launcher(i)]
+                  if icon_img is not None and launchers:
+                      install_icon(path.parent / 'res', icon_img)
+                      for node in [app] + launchers:
+                          if node is app or node.get(ns + 'icon') is not None:
+                              node.set(ns + 'icon', '@mipmap/' + ICON_NAME)
+                          if node is app or node.get(ns + 'roundIcon') is not None:
+                              node.set(ns + 'roundIcon', '@mipmap/' + ICON_NAME + '_round')
+                      merge_tools_replace(app, ['android:icon', 'android:roundIcon'])
+                      applied += 1
+                  tree.write(path, encoding='utf-8', xml_declaration=True)
+
+              if icon_img is not None and applied == 0:
+                  fail('tidak ditemukan activity launcher di AndroidManifest.xml, icon tidak bisa dipasang.')
+              if icon_img is not None:
+                  print('Custom icon terpasang di %d manifest.' % applied)
+
+
+          main()
           PYXML
           python3 "$RUNNER_TEMP/label.py"
       - name: Build Flutter APK
