@@ -121,22 +121,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd "$PROJECT_ROOT"
-          python3 - <<'PYXML'
+          cat > "$RUNNER_TEMP/label.py" <<'PYXML'
           import os, pathlib, xml.etree.ElementTree as ET
-          root = pathlib.Path('android')
           ns = '{http://schemas.android.com/apk/res/android}'
-          name = os.environ.get('APP_NAME', 'ALIPXD App')
-          manifests = list(root.rglob('src/main/AndroidManifest.xml'))
+          ET.register_namespace('android', 'http://schemas.android.com/apk/res/android')
+          ET.register_namespace('tools', 'http://schemas.android.com/tools')
+          root = pathlib.Path('android') if pathlib.Path('android').is_dir() else pathlib.Path('.')
+          name = os.environ.get('APP_NAME') or 'ALIPXD App'
+          manifests = [p for p in root.rglob('src/main/AndroidManifest.xml') if not {'node_modules', 'build'} & set(p.parts)]
           if not manifests:
               raise SystemExit('AndroidManifest.xml not found after platform preparation')
           for path in manifests:
               tree = ET.parse(path)
               app = tree.getroot().find('application')
-              if app is not None:
-                  app.set(ns + 'label', name)
-                  tree.write(path, encoding='utf-8', xml_declaration=True)
+              if app is None:
+                  continue
+              app.set(ns + 'label', name)
+              # Label pada activity/intent launcher menimpa label aplikasi, jadi ikut diganti.
+              for item in list(app.findall('activity')) + list(app.findall('activity-alias')):
+                  for intent in item.findall('intent-filter'):
+                      if any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER' for c in intent.findall('category')):
+                          for node in (item, intent):
+                              if node.get(ns + 'label') is not None:
+                                  node.set(ns + 'label', name)
+              tree.write(path, encoding='utf-8', xml_declaration=True)
           PYXML
+          python3 "$RUNNER_TEMP/label.py"
       - name: Build Flutter APK
         if: env.PROJECT_TYPE == 'flutter'
         shell: bash
@@ -147,6 +157,7 @@ jobs:
             grep -qi 'v1 embedding' build.log || exit 1
             rm -rf android
             flutter create --platforms=android --project-name alipxd_generated .
+            python3 "$RUNNER_TEMP/label.py"
             flutter build apk --release
           fi
           mkdir -p "$GITHUB_WORKSPACE/output"
