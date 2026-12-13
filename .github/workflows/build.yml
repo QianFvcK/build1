@@ -122,7 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/label.py" <<'PYXML'
-          import os, pathlib, xml.etree.ElementTree as ET
+          import os, pathlib, subprocess, xml.etree.ElementTree as ET
           ns = '{http://schemas.android.com/apk/res/android}'
           ET.register_namespace('android', 'http://schemas.android.com/apk/res/android')
           ET.register_namespace('tools', 'http://schemas.android.com/tools')
@@ -131,6 +131,7 @@ jobs:
           manifests = [p for p in root.rglob('src/main/AndroidManifest.xml') if not {'node_modules', 'build'} & set(p.parts)]
           if not manifests:
               raise SystemExit('AndroidManifest.xml not found after platform preparation')
+          icon = pathlib.Path(os.environ.get('GITHUB_WORKSPACE', '.')) / 'project' / 'alipxd_icon.png'
           for path in manifests:
               tree = ET.parse(path)
               app = tree.getroot().find('application')
@@ -144,6 +145,18 @@ jobs:
                           for node in (item, intent):
                               if node.get(ns + 'label') is not None:
                                   node.set(ns + 'label', name)
+              launchers = [i for i in list(app.findall('activity')) + list(app.findall('activity-alias'))
+                           if any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER' for c in i.findall('intent-filter/category'))]
+              if icon.is_file() and launchers:
+                  for folder, px in [('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)]:
+                      out = path.parent / 'res' / ('mipmap-' + folder)
+                      out.mkdir(parents=True, exist_ok=True)
+                      size = str(px) + 'x' + str(px)
+                      subprocess.run(['convert', str(icon) + '[0]', '-resize', size, '-background', 'none', '-gravity', 'center', '-extent', size, 'PNG32:' + str(out / 'alipxd_icon.png')], check=True)
+                  for node in [app] + launchers:
+                      for attr in ('icon', 'roundIcon'):
+                          if node is app or node.get(ns + attr) is not None:
+                              node.set(ns + attr, '@mipmap/alipxd_icon')
               tree.write(path, encoding='utf-8', xml_declaration=True)
           PYXML
           python3 "$RUNNER_TEMP/label.py"
