@@ -1,439 +1,397 @@
-# WORKFLOW_VERSION: 2
-# Kontrak dengan bot (server.js triggerWorkflow): inputs jobId, userId, payload(JSON: mode,url,buildType,perfMode,engine,tag).
-# Artifact APK bernama apk-<jobId>; log gagal bernama build-log-<jobId>.
-name: Build APK (Flutter / Gradle / Web2APK Auto)
-run-name: build-${{ github.event.inputs.jobId }}
-
+name: ALIPXD Universal APK Build
+run-name: ALIPXD ${{ inputs.jobId }}
 on:
   workflow_dispatch:
     inputs:
-      jobId:
-        description: 'Job ID from Bot'
-        required: true
-      userId:
-        description: 'User ID'
-        required: true
-      payload:
-        description: 'Build Payload (JSON)'
-        required: true
-      build_type:
-        description: 'release / debug'
-        required: false
-        default: 'release'
-
-concurrency:
-  group: build-${{ github.event.inputs.jobId }}
-  cancel-in-progress: false
-
+      jobId: { description: 'Build job ID', required: true, type: string }
+      userId: { description: 'Telegram user ID', required: true, type: string }
+      payload: { description: 'Build payload JSON', required: true, type: string }
+permissions:
+  contents: read
+  actions: read
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      GRADLE_OPTS: >-
-        -Dorg.gradle.daemon=false
-        -Dorg.gradle.parallel=true
-        -Dorg.gradle.caching=true
-        -Dorg.gradle.configureondemand=true
-        -Dorg.gradle.workers.max=4
-        -Dorg.gradle.jvmargs=-Xmx3g
-      TARGET_PLATFORMS: android-arm,android-arm64
-      GRADLE_ABIS: armeabi-v7a,arm64-v8a
-
+    timeout-minutes: 45
     steps:
-      - name: Parse payload
-        run: |
-          set -euo pipefail
-          echo '${{ github.event.inputs.payload }}' > payload.json
-          cat payload.json
-
-          # buildType dari payload (dikirim bot); fallback ke input build_type; default release
-          BT=$(jq -r '.buildType // empty' payload.json)
-          [ -z "$BT" ] && BT="$BUILD_TYPE"
-          echo "BUILD_TYPE=$BT" >> "$GITHUB_ENV"
-
-          # perfMode: fast = arm64 saja (tercepat) | low = arm32+arm64 (HP lama/low-end)
-          PERF=$(jq -r '.perfMode // "fast"' payload.json)
-          if [ "$PERF" = "low" ]; then
-            echo "TARGET_PLATFORMS=android-arm,android-arm64" >> "$GITHUB_ENV"
-            echo "GRADLE_ABIS=armeabi-v7a,arm64-v8a" >> "$GITHUB_ENV"
-          else
-            echo "TARGET_PLATFORMS=android-arm64" >> "$GITHUB_ENV"
-            echo "GRADLE_ABIS=arm64-v8a" >> "$GITHUB_ENV"
-          fi
-          echo "Profil build: $PERF | tipe: $BT"
-
-          MODE=$(jq -r '.mode // empty' payload.json)
-          if [ -z "$MODE" ]; then
-            if jq -e '.appName' payload.json >/dev/null 2>&1; then MODE="url"; else MODE="zip"; fi
-          fi
-          echo "MODE=$MODE" >> "$GITHUB_ENV"
-
-          if [ "$MODE" = "url" ]; then
-            WEB_URL=$(jq -r '.url // empty' payload.json)
-            APP_NAME=$(jq -r '.appName // "WebApp"' payload.json)
-            ICON_URL=$(jq -r '.iconUrl // empty' payload.json)
-            if [ -z "$WEB_URL" ]; then
-              echo "::error::mode=url tapi gak ada 'url' website di payload"
-              exit 1
-            fi
-            echo "WEB_URL=$WEB_URL" >> "$GITHUB_ENV"
-            echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
-            echo "ICON_URL=$ICON_URL" >> "$GITHUB_ENV"
-            echo "✅ Mode: Web2APK -> $WEB_URL ($APP_NAME)"
-          else
-            ZIP_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
-            if [ -z "$ZIP_URL" ]; then
-              echo "::error::Tidak ada zipAssetUrl / url di payload"
-              exit 1
-            fi
-            echo "ZIP_URL=$ZIP_URL" >> "$GITHUB_ENV"
-            echo "✅ Mode: ZIP project -> $ZIP_URL"
-          fi
-
-      - name: Download & extract ZIP
-        if: env.MODE == 'zip'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          rm -rf project_raw project.zip
-          mkdir -p project_raw
-
-          if [[ "$ZIP_URL" == *"api.github.com"* ]]; then
-            curl -fL --retry 3 --retry-delay 5 \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/octet-stream" \
-              -o project.zip "$ZIP_URL"
-          else
-            curl -fL --retry 3 --retry-delay 5 -o project.zip "$ZIP_URL"
-          fi
-
-          ls -lh project.zip
-          unzip -q project.zip -d project_raw
-
-          echo "=== Struktur root project_raw ==="
-          find project_raw -maxdepth 3 -type d | head -50
-          echo ""
-          echo "=== File kunci ==="
-          find project_raw -maxdepth 6 -type f \
-            \( -name "gradlew" -o -name "pubspec.yaml" \
-               -o -name "settings.gradle" -o -name "settings.gradle.kts" \
-               -o -name "build.gradle" -o -name "build.gradle.kts" \) \
-            -not -path "*/build/*" | head -30
-
-      - name: Setup Java 17
+      - name: Checkout worker
+        uses: actions/checkout@v4
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.38.0'
           channel: stable
-          cache: true
-
-      - name: Cache pub packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.pub-cache
-          key: pub-${{ runner.os }}-${{ hashFiles('project_raw/**/pubspec.lock') }}
-          restore-keys: pub-${{ runner.os }}-
-
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('project_raw/**/*.gradle*', 'project_raw/**/gradle-wrapper.properties') }}
-          restore-keys: gradle-${{ runner.os }}-
-
-      - name: Detect / Generate project
-        id: detect
+      - name: Download and inspect source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAYLOAD: ${{ github.event.inputs.payload }}
+        shell: bash
         run: |
           set -euo pipefail
-
-          if [ "$MODE" = "url" ]; then
-            SAFE_NAME=$(echo "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g' | sed -E 's/^[0-9]+/a&/')
-            [ -z "$SAFE_NAME" ] && SAFE_NAME="webapp"
-            export APP_NAME WEB_URL
-            DART_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; s=s.replace(chr(92),chr(92)*2).replace(chr(39),chr(92)+chr(39)); sys.stdout.write(s)")
-            XML_APP_NAME=$(python3 -c "import os,sys; s=os.environ['APP_NAME']; sys.stdout.write(''.join(c for c in s if c not in '&<>'+chr(34)))")
-            WEB_URL_SAFE=$(python3 -c "import os,sys; sys.stdout.write(os.environ['WEB_URL'].replace(chr(39),'%27'))")
-
-            mkdir -p project_raw
-            cd project_raw
-            echo "🛠️  flutter create $SAFE_NAME ..."
-            flutter create --org com.ziperr --project-name "$SAFE_NAME" --platforms=android --no-pub "$SAFE_NAME" >/dev/null
-            cd "$SAFE_NAME"
-
-            echo "📦 Nambah webview_flutter ..."
-            flutter pub add webview_flutter
-
-            HAS_ICON=false
-            if [ -n "$ICON_URL" ]; then
-              mkdir -p assets
-              if curl -fsSL --max-time 20 "$ICON_URL" -o assets/icon.png && [ -s assets/icon.png ]; then
-                HAS_ICON=true
-                echo "🎨 Icon custom terdeteksi, nambah flutter_launcher_icons ..."
-                flutter pub add dev:flutter_launcher_icons
-                printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' > flutter_launcher_icons.yaml
-              else
-                echo "::warning::Gagal download icon dari $ICON_URL, pakai icon default Flutter."
-              fi
-            fi
-
-            if [ "$HAS_ICON" = "true" ]; then
-              echo "🎨 Generate launcher icon ..."
-              dart run flutter_launcher_icons || echo "::warning::flutter_launcher_icons gagal, lanjut pakai icon default."
-            fi
-
-            export DART_APP_NAME WEB_URL_SAFE
-            echo 'aW1wb3J0ICdwYWNrYWdlOmZsdXR0ZXIvbWF0ZXJpYWwuZGFydCc7CmltcG9ydCAncGFja2FnZTp3ZWJ2aWV3X2ZsdXR0ZXIvd2Vidmlld19mbHV0dGVyLmRhcnQnOwoKdm9pZCBtYWluKCkgPT4gcnVuQXBwKGNvbnN0IFdlYkFwcCgpKTsKCmNsYXNzIFdlYkFwcCBleHRlbmRzIFN0YXRlbGVzc1dpZGdldCB7CiAgY29uc3QgV2ViQXBwKHtzdXBlci5rZXl9KTsKICBAb3ZlcnJpZGUKICBXaWRnZXQgYnVpbGQoQnVpbGRDb250ZXh0IGNvbnRleHQpIHsKICAgIHJldHVybiBNYXRlcmlhbEFwcCgKICAgICAgdGl0bGU6ICdfX0RBUlRfQVBQX05BTUVfXycsCiAgICAgIGRlYnVnU2hvd0NoZWNrZWRNb2RlQmFubmVyOiBmYWxzZSwKICAgICAgdGhlbWU6IFRoZW1lRGF0YSh1c2VNYXRlcmlhbDM6IHRydWUpLAogICAgICBob21lOiBjb25zdCBXZWJWaWV3UGFnZSgpLAogICAgKTsKICB9Cn0KCmNsYXNzIFdlYlZpZXdQYWdlIGV4dGVuZHMgU3RhdGVmdWxXaWRnZXQgewogIGNvbnN0IFdlYlZpZXdQYWdlKHtzdXBlci5rZXl9KTsKICBAb3ZlcnJpZGUKICBTdGF0ZTxXZWJWaWV3UGFnZT4gY3JlYXRlU3RhdGUoKSA9PiBfV2ViVmlld1BhZ2VTdGF0ZSgpOwp9CgpjbGFzcyBfV2ViVmlld1BhZ2VTdGF0ZSBleHRlbmRzIFN0YXRlPFdlYlZpZXdQYWdlPiB7CiAgbGF0ZSBmaW5hbCBXZWJWaWV3Q29udHJvbGxlciBjb250cm9sbGVyOwoKICBAb3ZlcnJpZGUKICB2b2lkIGluaXRTdGF0ZSgpIHsKICAgIHN1cGVyLmluaXRTdGF0ZSgpOwogICAgY29udHJvbGxlciA9IFdlYlZpZXdDb250cm9sbGVyKCkKICAgICAgLi5zZXRKYXZhU2NyaXB0TW9kZShKYXZhU2NyaXB0TW9kZS51bnJlc3RyaWN0ZWQpCiAgICAgIC4ubG9hZFJlcXVlc3QoVXJpLnBhcnNlKCdfX1dFQl9VUkxfU0FGRV9fJykpOwogIH0KCiAgQG92ZXJyaWRlCiAgV2lkZ2V0IGJ1aWxkKEJ1aWxkQ29udGV4dCBjb250ZXh0KSB7CiAgICByZXR1cm4gU2NhZmZvbGQoCiAgICAgIGJvZHk6IFNhZmVBcmVhKGNoaWxkOiBXZWJWaWV3V2lkZ2V0KGNvbnRyb2xsZXI6IGNvbnRyb2xsZXIpKSwKICAgICk7CiAgfQp9Cg==' | base64 -d > lib/main.dart
-            python3 -c "import os; p='lib/main.dart'; c=open(p).read(); c=c.replace('__DART_APP_NAME__', os.environ['DART_APP_NAME']).replace('__WEB_URL_SAFE__', os.environ['WEB_URL_SAFE']); open(p,'w').write(c)"
-
-            sed -i "s/android:label=\"[^\"]*\"/android:label=\"${XML_APP_NAME}\"/" android/app/src/main/AndroidManifest.xml
-
-            python3 -c "p='android/app/src/main/AndroidManifest.xml'; c=open(p).read(); c=c if 'android.permission.INTERNET' in c else c.replace('<application', '<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <application', 1); c=c if 'usesCleartextTraffic' in c else c.replace('<application', '<application android:usesCleartextTraffic=\"true\"', 1); open(p,'w').write(c)"
-
-            echo "type=flutter" >> "$GITHUB_OUTPUT"
-            echo "dir=project_raw/$SAFE_NAME" >> "$GITHUB_OUTPUT"
-            echo "✅ Web2APK project di-generate -> project_raw/$SAFE_NAME"
-
+          printf '%s' "$PAYLOAD" > payload.json
+          SOURCE_URL=$(jq -r '.url // .zipAssetUrl // empty' payload.json)
+          if [[ -z "$SOURCE_URL" ]]; then echo 'Missing source ZIP URL'; exit 1; fi
+          if [[ "$SOURCE_URL" == *"api.github.com"* ]]; then
+            curl --fail --location --retry 3 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$SOURCE_URL" -o source.zip
           else
-            PUBSPEC=$(find project_raw -type f -name pubspec.yaml \
-                      -not -path "*/build/*" -not -path "*/.dart_tool/*" | head -n 1)
-            GRADLEW=$(find project_raw -type f -name gradlew \
-                      -not -path "*/build/*" | head -n 1)
-            SETTINGS=$(find project_raw -type f \
-                      \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-                      -not -path "*/build/*" | head -n 1)
-
-            echo "pubspec : ${PUBSPEC:-<none>}"
-            echo "gradlew : ${GRADLEW:-<none>}"
-            echo "settings: ${SETTINGS:-<none>}"
-
-            if [ -n "$PUBSPEC" ]; then
-              DIR=$(dirname "$PUBSPEC")
-              echo "type=flutter" >> "$GITHUB_OUTPUT"
-              echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
-              echo "✅ Flutter project → $DIR"
-            elif [ -n "$GRADLEW" ]; then
-              DIR=$(dirname "$GRADLEW")
-              echo "type=gradle"  >> "$GITHUB_OUTPUT"
-              echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
-              echo "✅ Native Gradle project → $DIR"
-            elif [ -n "$SETTINGS" ]; then
-              DIR=$(dirname "$SETTINGS")
-              echo "type=gradle"  >> "$GITHUB_OUTPUT"
-              echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
-              echo "✅ Gradle project (no wrapper) → $DIR"
-            else
-              echo "::error::Project tidak dikenali (bukan Flutter / bukan Gradle)."
-              find project_raw -maxdepth 3
-              exit 1
+            curl --fail --location --retry 3 --retry-all-errors "$SOURCE_URL" -o source.zip
+          fi
+          unzip -tq source.zip
+          mkdir -p project
+          unzip -q source.zip -d project
+          TYPE=$(jq -r '.projectType // "auto"' payload.json)
+          case "$TYPE" in
+            auto)
+              if find project -type f -name pubspec.yaml -not -path '*/.dart_tool/*' -print -quit | grep -q .; then TYPE=flutter
+              elif find project -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' -print -quit | grep -q .; then TYPE=android
+              elif find project -type f -name package.json -not -path '*/node_modules/*' -print -quit | grep -q .; then TYPE=reactnative
+              elif find project -type f -name index.html -not -path '*/node_modules/*' -print -quit | grep -q .; then TYPE=web
+              else echo 'Could not detect project type'; exit 1; fi ;;
+            flutter|android|web|reactnative) ;;
+            *) echo "Unsupported project type: $TYPE"; exit 1 ;;
+          esac
+          case "$TYPE" in
+            flutter) MARKER=pubspec.yaml ;;
+            android) MARKER=settings.gradle ;;
+            reactnative) MARKER=package.json ;;
+            web) MARKER=index.html ;;
+          esac
+          ROOT=$(find project -type f -name "$MARKER" -not -path '*/node_modules/*' -not -path '*/.gradle/*' -printf '%h\n' -quit)
+          if [[ -z "$ROOT" && "$TYPE" == android ]]; then ROOT=$(find project -type f -name settings.gradle.kts -not -path '*/.gradle/*' -printf '%h\n' -quit); fi
+          if [[ -z "$ROOT" ]]; then echo "Project root not found for $TYPE"; exit 1; fi
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "PROJECT_TYPE=$TYPE" >> "$GITHUB_ENV"
+          APP_NAME=$(jq -r '.appName // "ALIPXD App"' payload.json)
+          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          ICON_PATH=$(jq -r '.iconPath // empty' payload.json)
+          if [[ -n "$ICON_PATH" ]]; then
+            case "$ICON_PATH" in
+              /*|*..*) echo "::error::ALIPXD_ICON: path icon tidak valid ($ICON_PATH)"; exit 1 ;;
+            esac
+            if [[ ! -s "project/$ICON_PATH" ]]; then
+              echo "::error::ALIPXD_ICON: file icon $ICON_PATH tidak ditemukan di dalam ZIP source."; exit 1
             fi
+            echo "Custom icon: $ICON_PATH"
           fi
-
-      - name: Tune gradle.properties
+          echo "ICON_PATH=$ICON_PATH" >> "$GITHUB_ENV"
+          echo "Detected $TYPE project at $ROOT"
+          find "$ROOT" -maxdepth 2 -type f | head -80 || true
+      - name: Prepare Flutter Android platform
+        if: env.PROJECT_TYPE == 'flutter'
+        shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ steps.detect.outputs.type }}" = "flutter" ]; then
-            GP="${{ steps.detect.outputs.dir }}/android/gradle.properties"
-          else
-            GP="${{ steps.detect.outputs.dir }}/gradle.properties"
+          cd "$PROJECT_ROOT"
+          if [[ ! -f android/app/build.gradle && ! -f android/app/build.gradle.kts ]]; then
+            rm -rf android
+            flutter create --platforms=android --project-name alipxd_generated .
           fi
-          mkdir -p "$(dirname "$GP")"
-          touch "$GP"
-          sed -i '/org.gradle.jvmargs/d;/org.gradle.parallel/d;/org.gradle.caching/d;/org.gradle.daemon/d;/org.gradle.configureondemand/d;/org.gradle.workers.max/d' "$GP" || true
-          {
-            echo ""
-            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
-            echo "org.gradle.parallel=true"
-            echo "org.gradle.caching=true"
-            echo "org.gradle.daemon=false"
-            echo "org.gradle.configureondemand=true"
-            echo "org.gradle.workers.max=4"
-          } >> "$GP"
-
-      - name: Speed up Gradle (skip lintVital)
+          flutter pub get
+      - name: Prepare Web project for Android
+        if: env.PROJECT_TYPE == 'web'
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.gradle/init.d"
-          echo 'Ly8gSW5pdCBzY3JpcHQgR3JhZGxlOiBtYXRpaW4gbGludFZpdGFsKiAoY2VrIGxpbnQgb3RvbWF0aXMgZGkgYXNzZW1ibGVSZWxlYXNlKS4KLy8gR2FrIG5nYXJ1aCBrZSBpc2kgQVBLLCBjdW1hIG5hbWJhaCB3YWt0dSBidWlsZC4KYWxscHJvamVjdHMgewogICAgdGFza3MuY29uZmlndXJlRWFjaCB7IHRhc2sgLT4KICAgICAgICBpZiAodGFzay5uYW1lLnN0YXJ0c1dpdGgoJ2xpbnRWaXRhbCcpKSB7CiAgICAgICAgICAgIHRhc2suZW5hYmxlZCA9IGZhbHNlCiAgICAgICAgfQogICAgfQp9Cg==' | base64 -d > "$HOME/.gradle/init.d/fastbuild.gradle"
-          echo "✅ init script terpasang:"
-          cat "$HOME/.gradle/init.d/fastbuild.gradle"
-
-      - name: Use preinstalled NDK (skip download)
-        if: env.MODE == 'url'
-        working-directory: ${{ steps.detect.outputs.dir }}
+          cd "$PROJECT_ROOT"
+          mkdir -p www
+          if [[ ! -f www/index.html ]]; then tar --exclude=./www --exclude=./node_modules --exclude=./android -cf - . | tar -xf - -C www; fi
+          if [[ ! -f package.json ]]; then printf '{"name":"alipxd-web-app","version":"1.0.0","private":true}' > package.json; fi
+          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          rm -f capacitor.config.*
+          npx cap init "$APP_NAME" com.alipxd.generated --web-dir=www
+          npx cap add android
+          npx cap sync android
+      - name: Setup Java 21 for Web
+        if: env.PROJECT_TYPE == 'web'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare React Native Android platform
+        if: env.PROJECT_TYPE == 'reactnative'
+        shell: bash
         run: |
           set -euo pipefail
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          NDK_VER=$(ls -1 "$SDK/ndk" 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -z "$NDK_VER" ]; then
-            echo "ℹ️ Gak ada NDK preinstalled di $SDK/ndk -- biarin Gradle download."
-            exit 0
-          fi
-          for f in android/app/build.gradle.kts android/app/build.gradle; do
-            if [ -f "$f" ] && grep -qE 'ndkVersion[[:space:]]*=?[[:space:]]*flutter\.ndkVersion' "$f"; then
-              sed -i -E 's/ndkVersion[[:space:]]*=?[[:space:]]*flutter\.ndkVersion/ndkVersion = "'"$NDK_VER"'"/' "$f"
-              echo "✅ $f -> ndkVersion = $NDK_VER (preinstalled, gak perlu download)"
-              exit 0
+          cd "$PROJECT_ROOT"
+          npm install --no-audit --no-fund
+          if [[ ! -d android ]]; then
+            if ! node -e "const p=require('./package.json');process.exit(p.dependencies?.expo||p.devDependencies?.expo?0:1)"; then
+              echo 'React Native project without android/ must be an Expo project to generate native files.'; exit 1
             fi
-          done
-          echo "ℹ️ Baris 'ndkVersion = flutter.ndkVersion' gak ketemu -- dilewati."
+            npx expo prebuild --platform android --non-interactive
+          fi
+      - name: Prepare icon tools
+        if: env.ICON_PATH != ''
+        shell: bash
+        run: |
+          if python3 -c 'import PIL' 2>/dev/null; then exit 0; fi
+          python3 -m pip install --quiet pillow 2>/dev/null || python3 -m pip install --quiet --break-system-packages pillow 2>/dev/null || true
+          if python3 -c 'import PIL' 2>/dev/null; then exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil
+          python3 -c 'import PIL'
+      - name: Apply app name
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/label.py" <<'PYXML'
+          #!/usr/bin/env python3
+          # ALIPXD worker: pasang nama aplikasi + (opsional) custom launcher icon ke semua manifest Android.
+          # Dipanggil dari workflow build.yml (step "Apply app name") dan ulang dari step build Flutter
+          # bila platform android dibuat ulang. Env: APP_NAME, ICON_PATH (relatif terhadap folder `project/`),
+          # GITHUB_WORKSPACE.
+          import os
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
 
+          ANDROID_NS = 'http://schemas.android.com/apk/res/android'
+          TOOLS_NS = 'http://schemas.android.com/tools'
+          ns = '{%s}' % ANDROID_NS
+          tns = '{%s}' % TOOLS_NS
+          ET.register_namespace('android', ANDROID_NS)
+          ET.register_namespace('tools', TOOLS_NS)
+
+          LEGACY = [('mdpi', 48), ('hdpi', 72), ('xhdpi', 96), ('xxhdpi', 144), ('xxxhdpi', 192)]
+          ADAPTIVE = [('mdpi', 108), ('hdpi', 162), ('xhdpi', 216), ('xxhdpi', 324), ('xxxhdpi', 432)]
+          ADAPTIVE_SCALE = 66.0 / 108.0  # area aman adaptive icon (66dp dari kanvas 108dp)
+          ICON_NAME = 'alipxd_icon'
+
+
+          def fail(message):
+              print('::error::ALIPXD_ICON: ' + message)
+              sys.exit(1)
+
+
+          def load_icon(path):
+              try:
+                  from PIL import Image, ImageOps
+              except ImportError:
+                  fail('Pillow tidak tersedia di worker, icon tidak dapat diproses.')
+              try:
+                  img = Image.open(path)
+                  img.load()
+                  img = ImageOps.exif_transpose(img)
+                  if getattr(img, 'n_frames', 1) > 1:
+                      img.seek(0)
+                  return img.convert('RGBA')
+              except Exception as exc:  # noqa: BLE001
+                  fail('file icon tidak dapat dibaca sebagai gambar PNG/JPG (%s).' % exc)
+
+
+          def fit_square(img, size, scale=1.0):
+              """Skalakan gambar agar muat di kanvas persegi transparan size x size, tanpa terpotong."""
+              from PIL import Image
+              inner = max(1, int(round(size * scale)))
+              w, h = img.size
+              ratio = min(inner / float(w), inner / float(h))
+              nw, nh = max(1, int(round(w * ratio))), max(1, int(round(h * ratio)))
+              resized = img.resize((nw, nh), Image.LANCZOS)
+              canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+              canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2))  # tanpa mask: salin RGBA apa adanya
+              return canvas
+
+
+          def round_icon(square, size):
+              from PIL import Image, ImageChops, ImageDraw
+              big = size * 4
+              mask = Image.new('L', (big, big), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, big - 1, big - 1), fill=255)
+              mask = mask.resize((size, size), Image.LANCZOS)
+              out = square.copy()
+              out.putalpha(ImageChops.multiply(square.getchannel('A'), mask))
+              return out
+
+
+          def background_hex(img):
+              """Warna latar adaptive icon: rata-rata 4 sudut bila gambar opaque, selain itu putih."""
+              w, h = img.size
+              pts = [img.getpixel(p) for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+              if all(p[3] >= 250 for p in pts):
+                  r, g, b = [int(round(sum(p[i] for p in pts) / 4.0)) for i in range(3)]
+                  return '#%02X%02X%02X' % (r, g, b)
+              return '#FFFFFF'
+
+
+          def write_xml(path, text):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(text, encoding='utf-8')
+
+
+          def install_icon(res, img):
+              """Tulis semua varian launcher icon ke folder res/ sebuah modul Android."""
+              for folder, px in LEGACY:
+                  out = res / ('mipmap-' + folder)
+                  out.mkdir(parents=True, exist_ok=True)
+                  square = fit_square(img, px)
+                  square.save(out / (ICON_NAME + '.png'), 'PNG')
+                  round_icon(square, px).save(out / (ICON_NAME + '_round.png'), 'PNG')
+              for folder, px in ADAPTIVE:
+                  out = res / ('mipmap-' + folder)
+                  out.mkdir(parents=True, exist_ok=True)
+                  fit_square(img, px, ADAPTIVE_SCALE).save(out / (ICON_NAME + '_foreground.png'), 'PNG')
+              write_xml(res / 'values' / (ICON_NAME + '_colors.xml'),
+                        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="%s_background">%s</color>\n</resources>\n'
+                        % (ICON_NAME, background_hex(img)))
+              adaptive = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                          '<adaptive-icon xmlns:android="%s">\n'
+                          '    <background android:drawable="@color/%s_background"/>\n'
+                          '    <foreground android:drawable="@mipmap/%s_foreground"/>\n'
+                          '</adaptive-icon>\n') % (ANDROID_NS, ICON_NAME, ICON_NAME)
+              write_xml(res / 'mipmap-anydpi-v26' / (ICON_NAME + '.xml'), adaptive)
+              write_xml(res / 'mipmap-anydpi-v26' / (ICON_NAME + '_round.xml'), adaptive)
+
+
+          def merge_tools_replace(app, attrs):
+              current = [v.strip() for v in (app.get(tns + 'replace') or '').split(',') if v.strip()]
+              for attr in attrs:
+                  if attr not in current:
+                      current.append(attr)
+              app.set(tns + 'replace', ','.join(current))
+
+
+          def is_launcher(item):
+              return any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER'
+                         for c in item.findall('intent-filter/category'))
+
+
+          def main():
+              name = os.environ.get('APP_NAME') or 'ALIPXD App'
+              icon_rel = (os.environ.get('ICON_PATH') or '').strip()
+              workspace = pathlib.Path(os.environ.get('GITHUB_WORKSPACE', '.'))
+              root = pathlib.Path('android') if pathlib.Path('android').is_dir() else pathlib.Path('.')
+              manifests = [p for p in root.rglob('src/main/AndroidManifest.xml')
+                           if not {'node_modules', 'build'} & set(p.parts)]
+              if not manifests:
+                  raise SystemExit('AndroidManifest.xml not found after platform preparation')
+
+              icon_img = None
+              if icon_rel:
+                  icon_file = workspace / 'project' / icon_rel
+                  if not icon_file.is_file():
+                      fail('file icon "%s" tidak ada di dalam source yang diunduh worker.' % icon_rel)
+                  icon_img = load_icon(icon_file)
+                  print('Custom icon: %s (%dx%d)' % (icon_rel, icon_img.size[0], icon_img.size[1]))
+
+              applied = 0
+              for path in manifests:
+                  tree = ET.parse(path)
+                  app = tree.getroot().find('application')
+                  if app is None:
+                      continue
+                  app.set(ns + 'label', name)
+                  items = list(app.findall('activity')) + list(app.findall('activity-alias'))
+                  # Label pada activity/intent launcher menimpa label aplikasi, jadi ikut diganti.
+                  for item in items:
+                      for intent in item.findall('intent-filter'):
+                          if any(c.get(ns + 'name') == 'android.intent.category.LAUNCHER' for c in intent.findall('category')):
+                              for node in (item, intent):
+                                  if node.get(ns + 'label') is not None:
+                                      node.set(ns + 'label', name)
+                  launchers = [i for i in items if is_launcher(i)]
+                  if icon_img is not None and launchers:
+                      install_icon(path.parent / 'res', icon_img)
+                      for node in [app] + launchers:
+                          if node is app or node.get(ns + 'icon') is not None:
+                              node.set(ns + 'icon', '@mipmap/' + ICON_NAME)
+                          if node is app or node.get(ns + 'roundIcon') is not None:
+                              node.set(ns + 'roundIcon', '@mipmap/' + ICON_NAME + '_round')
+                      merge_tools_replace(app, ['android:icon', 'android:roundIcon'])
+                      applied += 1
+                  tree.write(path, encoding='utf-8', xml_declaration=True)
+
+              if icon_img is not None and applied == 0:
+                  fail('tidak ditemukan activity launcher di AndroidManifest.xml, icon tidak bisa dipasang.')
+              if icon_img is not None:
+                  print('Custom icon terpasang di %d manifest.' % applied)
+
+
+          main()
+          PYXML
+          python3 "$RUNNER_TEMP/label.py"
       - name: Build Flutter APK
-        if: steps.detect.outputs.type == 'flutter'
-        working-directory: ${{ steps.detect.outputs.dir }}
+        if: env.PROJECT_TYPE == 'flutter'
+        shell: bash
         run: |
           set -euo pipefail
-          flutter config --no-analytics >/dev/null 2>&1 || true
-          [ "$MODE" != "url" ] && flutter pub get
-          BT="$BUILD_TYPE"
-          flutter build apk --$BT \
-            --target-platform=$TARGET_PLATFORMS \
-            --no-tree-shake-icons \
-            --no-shrink \
-            --no-pub 2>&1 | tee build.log
-
-      - name: Build Native APK
-        if: steps.detect.outputs.type == 'gradle'
-        working-directory: ${{ steps.detect.outputs.dir }}
+          cd "$PROJECT_ROOT"
+          if ! flutter build apk --release 2>&1 | tee build.log; then
+            grep -qi 'v1 embedding' build.log || exit 1
+            rm -rf android
+            flutter create --platforms=android --project-name alipxd_generated .
+            python3 "$RUNNER_TEMP/label.py"
+            flutter build apk --release
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/output/${{ github.event.inputs.jobId }}.apk"
+      - name: Build Android Native APK
+        if: env.PROJECT_TYPE == 'android'
+        shell: bash
         run: |
           set -euo pipefail
-          BT="$BUILD_TYPE"
-          if [ "$BT" = "debug" ]; then TASK="assembleDebug"; else TASK="assembleRelease"; fi
-
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            CMD="./gradlew"
-            echo "✅ Pakai gradle wrapper"
-          else
-            echo "⚠️ gradlew tidak ada, generate wrapper dulu"
-            gradle wrapper --gradle-version 8.7 || true
-            if [ -f gradlew ]; then
-              chmod +x gradlew
-              CMD="./gradlew"
-            else
-              CMD="gradle"
-            fi
-          fi
-
-          echo "Running: $CMD $TASK"
-          $CMD "$TASK" \
-            --parallel --build-cache \
-            -Pandroid.injected.build.abi=$GRADLE_ABIS 2>&1 | tee build.log || {
-              echo "::error::Build gagal. Cek log di atas."
-              tail -100 build.log
-              exit 1
-            }
-
-      - name: Debug - scan all APK
-        if: failure()
-        run: |
-          echo "=== SEMUA APK di project_raw ==="
-          find project_raw -type f -name "*.apk" -exec ls -lh {} \; 2>/dev/null || echo "TIDAK ADA APK"
-          echo ""
-          echo "=== Tree project_raw/app/build/outputs ==="
-          find project_raw -type d -name "outputs" -exec find {} -maxdepth 3 -type d \; 2>/dev/null || true
-          echo ""
-          echo "=== File di outputs ==="
-          find project_raw -type d -name "outputs" -exec find {} -type f \; 2>/dev/null || true
-
-      - name: Locate APK
-        id: locate
+          cd "$PROJECT_ROOT"
+          if [[ ! -f gradlew || ! -f gradle/wrapper/gradle-wrapper.jar ]]; then gradle wrapper --gradle-version 8.11.1; fi
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          APK=$(find . -path '*/build/outputs/apk/release/*.apk' -type f -print -quit)
+          [[ -n "$APK" && -s "$APK" ]]
+          cp "$APK" "$GITHUB_WORKSPACE/output/${{ github.event.inputs.jobId }}.apk"
+      - name: Build Web APK
+        if: env.PROJECT_TYPE == 'web'
+        shell: bash
         run: |
           set -euo pipefail
-          APK=""
-
-          if [ "${{ steps.detect.outputs.type }}" = "flutter" ]; then
-            LOG="${{ steps.detect.outputs.dir }}/build.log"
-            if [ -f "$LOG" ]; then
-              REL=$(grep -oE 'Built [^ ]+\.apk' "$LOG" | tail -n1 | sed -E 's/^Built //')
-              if [ -n "$REL" ]; then
-                CAND="${{ steps.detect.outputs.dir }}/$REL"
-                if [ -f "$CAND" ]; then
-                  APK="$CAND"
-                  echo "✅ APK dari build.log (path resmi Flutter): $APK"
-                else
-                  echo "⚠️ build.log nyebut '$REL' tapi file-nya gak ada di $CAND"
-                fi
-              else
-                echo "⚠️ Gak nemu baris 'Built ...apk' di build.log"
-              fi
-            fi
+          cd "$PROJECT_ROOT/android"
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          APK=$(find app/build/outputs/apk/release -type f -name '*.apk' -print -quit)
+          [[ -n "$APK" && -s "$APK" ]]
+          cp "$APK" "$GITHUB_WORKSPACE/output/${{ github.event.inputs.jobId }}.apk"
+      - name: Build React Native APK
+        if: env.PROJECT_TYPE == 'reactnative'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT/android"
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          APK=$(find app/build/outputs/apk/release -type f -name '*.apk' -print -quit)
+          [[ -n "$APK" && -s "$APK" ]]
+          cp "$APK" "$GITHUB_WORKSPACE/output/${{ github.event.inputs.jobId }}.apk"
+      - name: Sign APK if unsigned
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="output/${{ github.event.inputs.jobId }}.apk"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          if ! "$BT/apksigner" verify "$APK"; then
+            keytool -genkeypair -keystore ks.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=ALIPXD
+            "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+            "$BT/apksigner" sign --ks ks.jks --ks-pass pass:android --out "$APK" aligned.apk
           fi
-
-          if [ -z "$APK" ]; then
-            echo "↩️ Fallback strategy 1 (exclude intermediates/tmp/kotlin/.gradle)"
-            APK=$(find project_raw -type f -name "*.apk" \
-                  -not -path "*/intermediates/*" \
-                  -not -path "*/tmp/*" \
-                  -not -path "*/kotlin/*" \
-                  -not -path "*/.gradle/*" \
-                  2>/dev/null | head -n 1 || true)
-          fi
-          if [ -z "$APK" ]; then
-            echo "↩️ Fallback strategy 2 (include intermediates)"
-            APK=$(find project_raw -type f -name "*.apk" \
-                  -not -path "*/.gradle/*" \
-                  2>/dev/null | head -n 1 || true)
-          fi
-          if [ -z "$APK" ]; then
-            echo "↩️ Fallback strategy 3 (flutter-build path)"
-            APK=$(find project_raw -type f -name "*.apk" \
-                  -path "*/flutter-build/*" \
-                  2>/dev/null | head -n 1 || true)
-          fi
-
-          if [ -z "$APK" ]; then
-            echo "::error::APK tidak ditemukan setelah semua strategy."
-            echo "=== Isi build.log (100 baris terakhir) ==="
-            tail -100 "${{ steps.detect.outputs.dir }}/build.log" 2>/dev/null || echo "(build.log tidak ada)"
-            echo ""
-            echo "=== Full tree project_raw/app/build ==="
-            find project_raw -type d -name "build" -exec find {} -maxdepth 4 -type d \; 2>/dev/null | head -50 || true
-            echo ""
-            echo "=== Semua file .apk (full scan) ==="
-            find / -type f -name "*.apk" 2>/dev/null | grep -v "/proc/" | head -20 || true
-            exit 1
-          fi
-
-          APK_DIR=$(dirname "$APK")
-          APK_SIZE=$(stat -c%s "$APK" 2>/dev/null || echo "0")
-          echo "✅ APK ditemukan: $APK"
-          echo "📁 Folder: $APK_DIR"
-          echo "📦 Size: $APK_SIZE bytes"
-
-          if [ "$APK_SIZE" -lt 1000 ]; then
-            echo "::error::APK terlalu kecil ($APK_SIZE bytes), kemungkinan corrupt."
-            exit 1
-          fi
-
-          echo "APK_DIR=$APK_DIR" >> "$GITHUB_ENV"
-          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
-
-      - name: Upload artifact
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="output/${{ github.event.inputs.jobId }}.apk"
+          test -s "$APK"
+          file "$APK"
+          unzip -tq "$APK"
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.jobId }}
-          path: ${{ env.APK_PATH }}
-          compression-level: 0
-          retention-days: 1
+          path: output/${{ github.event.inputs.jobId }}.apk
           if-no-files-found: error
-
-      - name: Upload build log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-${{ github.event.inputs.jobId }}
-          path: |
-            ${{ steps.detect.outputs.dir }}/build.log
-            ${{ steps.detect.outputs.dir }}/android/build.log
-          if-no-files-found: ignore
-          retention-days: 1
+          retention-days: 3
